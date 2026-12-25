@@ -124,6 +124,43 @@ impl Rate {
         Some((p95, longest))
     }
 
+    /// How smooth the last two seconds were. A plain average hides a picture that stays: it is one of 240, and yet it is
+    /// what one sees. With each picture counted for as long as it stays, 120 even ones a second are 120, and with some
+    /// that stay longer they are fewer. On a display that shows whole pictures they stay for whole refreshes.
+    fn motion(&self, now: Instant, refresh_hz: Option<u32>) -> Option<Motion> {
+        let recent: Vec<_> = (self.0.iter())
+            .filter(|time| now.saturating_duration_since(**time) <= RATE_WINDOW)
+            .collect();
+        let refresh = refresh_hz
+            .filter(|&hz| hz > 0)
+            .map(|hz| 1.0 / f64::from(hz));
+        let mut stays = Vec::new();
+        let mut carried = 0.0;
+        for pair in recent.windows(2) {
+            let stay = pair[1].duration_since(*pair[0]).as_secs_f64() + carried;
+            carried = 0.0;
+            match refresh {
+                // the next one came within the same refresh: it was never seen
+                Some(refresh) if stay < 0.5 * refresh => carried = stay,
+                Some(refresh) => stays.push((stay / refresh).round() * refresh),
+                None => stays.push(stay),
+            }
+        }
+        let longest = stays.iter().copied().fold(0.0, f64::max);
+        // the one that is there now, once it stays longer than all the others
+        let last = now
+            .saturating_duration_since(**recent.last()?)
+            .as_secs_f64();
+        if last > longest + refresh.unwrap_or(0.0) {
+            stays.push(last);
+        }
+        let squares: f64 = stays.iter().map(|stay| stay * stay).sum();
+        (stays.len() >= 2 && squares > 0.0).then(|| Motion {
+            fps: stays.iter().sum::<f64>() / squares,
+            longest_ms: 1000.0 * stays.iter().copied().fold(0.0, f64::max),
+        })
+    }
+
     fn per_second(&self, now: Instant) -> f64 {
         self.0
             .iter()
@@ -179,6 +216,12 @@ struct Metrics {
     calibration: Option<WarpCalibration>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Motion {
+    pub fps: f64,
+    pub longest_ms: f64,
+}
+
 #[derive(Default)]
 pub(crate) struct HudMetrics {
     pub status: &'static str,
@@ -200,6 +243,8 @@ pub(crate) struct HudMetrics {
     pub busy: u64,
     pub warp: Option<WarpHud>,
     pub recorded: Option<Duration>,
+    /// None: not asked for.
+    pub motion: Option<Option<Motion>>,
 }
 
 pub(crate) struct WarpHud {
@@ -213,6 +258,7 @@ pub(crate) struct WarpHud {
 struct State {
     metrics: Metrics,
     latest: Option<Picture>,
+    page: Option<Picture>,
     incoming: VecDeque<Picture>,
     dropped: u32,
     playback: Option<Playback>,
@@ -241,6 +287,12 @@ impl State {
 #[derive(Default)]
 pub(crate) struct Shared {
     pub(crate) zones: Option<Observer>,
+    shows_pages: AtomicBool,
+    /// The output is a window of its own: it has to show the page as well.
+    preview: bool,
+    preview_closed: AtomicBool,
+    video_started: AtomicBool,
+    video: Mutex<crate::video_area::VideoArea>,
     pub(crate) frame_pool: FramePool,
     stopped: AtomicBool,
     id: u64,
@@ -412,6 +464,90 @@ impl Shared {
 
     pub(crate) fn plays_video(&self) -> bool {
         self.content() != Content::Game
+    }
+
+    /// Video only in browsers is on, and Content is not Game: the video in the page is found, and only the video is
+    /// generated for.
+    pub(crate) fn follows_video(&self) -> bool {
+        self.shows_pages.load(Ordering::Relaxed) && { self.generation().finds_video() }
+    }
+
+    pub(crate) fn stop_following_video(&self) {
+        let followed = self.follows_video();
+        self.shows_pages.store(false, Ordering::Relaxed);
+        if followed {
+            self.log("warn", "video.not_followed", "the whole window is used");
+        }
+    }
+
+    pub(crate) fn video_capture(
+        &self,
+        now: Instant,
+        changed: &crate::source_clock::Changed,
+        painted: Vec<crate::video_area::Part>,
+    ) -> crate::gpu_frames::Counts {
+        let mut video = self.video.lock().unwrap();
+        video.paints(painted);
+        let capture = video.capture(host_ms(now), changed);
+        if video.started() {
+            self.video_started.store(true, Ordering::Release);
+        }
+        match capture {
+            crate::video_area::Capture::Frame => crate::gpu_frames::Counts::Frame,
+            crate::video_area::Capture::Page => crate::gpu_frames::Counts::Seen,
+        }
+    }
+
+    /// The newest frame of the source, as the window itself shows it.
+    pub(crate) fn latest(&self) -> Option<Picture> {
+        self.state.lock().unwrap().latest.clone()
+    }
+
+    /// The window with the output is gone, and nobody but the user closes the preview.
+    pub(crate) fn preview_closed(&self) {
+        self.preview_closed.store(self.preview, Ordering::Release);
+    }
+
+    /// The page has changed, its video has not.
+    pub(crate) fn page_changed(
+        &self,
+        (width, height): (u32, u32),
+        arrived: Instant,
+        gpu: Arc<crate::gpu_frames::GpuFrame>,
+    ) {
+        if !self.preview {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let sequence = state.latest.as_ref().map_or(0, |frame| frame.sequence);
+        state.page = Some(Picture {
+            sequence,
+            width,
+            height,
+            arrived,
+            pixels: Pixels::Gpu(gpu),
+            held: None,
+        });
+    }
+
+    /// The page with its video as the window shows it now, for the preview.
+    pub(crate) fn page(&self) -> Option<Picture> {
+        self.state.lock().unwrap().page.clone()
+    }
+
+    pub(crate) fn video_window(&self, fullscreen: bool) {
+        let refresh_hz = self.refresh_hz.load(Ordering::Relaxed);
+        let mut video = self.video.lock().unwrap();
+        video.set_window(fullscreen, refresh_hz);
+    }
+
+    /// What of the window the output covers now.
+    pub(crate) fn video_view(&self, now: Instant) -> crate::video_area::View {
+        if self.follows_video() {
+            self.video.lock().unwrap().view(host_ms(now))
+        } else {
+            crate::video_area::View::default()
+        }
     }
 
     pub(crate) fn stopped(&self) -> bool {
@@ -653,6 +789,9 @@ impl Shared {
             state.metrics.busy += 1;
         }
         state.incoming.push_back(picture.clone());
+        if self.preview {
+            state.page = Some(picture.clone());
+        }
         state.latest = Some(picture);
         self.work.notify_all();
         sequence
@@ -905,7 +1044,14 @@ impl Shared {
                 missed: m.warp_missed,
             }),
             recorded: self.recorder.as_ref().map(|recorder| recorder.elapsed()),
+            motion: None,
         }
+    }
+
+    /// `refresh_hz` of a display that shows whole pictures only.
+    pub(crate) fn motion(&self, refresh_hz: Option<u32>) -> Option<Motion> {
+        let state = self.state.lock().unwrap();
+        state.metrics.rendered.motion(Instant::now(), refresh_hz)
     }
 
     pub(crate) fn latency(&self) -> String {
@@ -1291,6 +1437,11 @@ impl Worker<'_> {
             slot,
         } = arrival;
         let arrived = frame.arrived;
+        if self.shared.video_started.swap(false, Ordering::AcqRel) {
+            // A new pacer: one that is reset keeps the rate it measured, and the pause before the video as an interval
+            // of it is up to 750 ms of delay, which shrink by 60 ms a second.
+            self.shared.new_playback(&self.runtime)?;
+        }
         let (id, requests, wants_pair) = {
             let mut state = self.shared.state.lock().unwrap();
             let Some(playback) = state.playback.as_mut() else {
@@ -1970,6 +2121,8 @@ impl Session {
         let generation = generation.for_session();
         let shared = Arc::new(Shared {
             id,
+            shows_pages: AtomicBool::new(crate::capture::shows_pages(target)),
+            preview,
             zones,
             generation: Mutex::new(generation),
             state: Mutex::new(State {
@@ -2047,6 +2200,11 @@ impl Session {
         });
 
         Self { shared, supervisor }
+    }
+
+    /// The user has closed the preview window.
+    pub(crate) fn preview_closed(&self) -> bool {
+        self.shared.preview_closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn lost(&self) -> bool {

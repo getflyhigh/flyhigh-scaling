@@ -345,27 +345,25 @@ fn an_idle_counter_is_the_mark_alone() -> Result<()> {
 #[test]
 fn the_text_colour_turns_gradually() {
     let start = Instant::now();
-    let mut backdrop = Backdrop {
-        dark: true,
-        ..Backdrop::default()
-    };
-    assert_eq!(backdrop.shade(start), 1.);
-    assert!(!backdrop.turning());
-    backdrop.dark = false;
-    let first = backdrop.shade(start + Duration::from_millis(330));
+    let mut shade = Shade::default();
+    let mut dark = true;
+    assert_eq!(shade.toward(dark, start), 1.);
+    assert!(!shade.turning(dark));
+    dark = false;
+    let first = shade.toward(dark, start + Duration::from_millis(330));
     assert!(first > 0.9, "{first}");
     let mut at = start + Duration::from_millis(330);
     let mut drawings = 0;
-    while backdrop.turning() {
+    while shade.turning(dark) {
         at += STEP;
-        backdrop.shade(at);
+        shade.toward(dark, at);
         drawings += 1;
     }
     assert!(
         drawings + 1 >= (TURN.as_millis() / STEP.as_millis()) as usize,
         "{drawings}"
     );
-    assert_eq!(backdrop.shade(at), 0.);
+    assert_eq!(shade.toward(dark, at), 0.);
 }
 
 #[test]
@@ -555,4 +553,143 @@ fn a_hidden_picture_has_no_delay_figure() {
     assert_eq!(delay_text(14.4, 240.), "14");
     assert_eq!(delay_text(f32::NAN, 240.), "—");
     assert_eq!(delay_text(14.4, 0.), "—");
+}
+
+#[test]
+fn the_smoothness_is_a_second_line() -> Result<()> {
+    let mut hud = Hud {
+        hz: 144,
+        scale: 1.5,
+        shade: 0.,
+        backing: 1.,
+        full: false,
+        numbers: None,
+        uncapped: false,
+        stats: HudMetrics {
+            unique: 30.,
+            drawn: 120.,
+            age_ms: 93.,
+            display_ms: 1.,
+            motion: Some(Some(crate::session::Motion {
+                fps: 108.,
+                longest_ms: 13.9,
+            })),
+            ..Shared::default().hud_metrics()
+        },
+        own: None,
+        pacer: None,
+        way: Way::default(),
+        overloaded: None,
+        covered_by: None,
+        zones: None,
+    };
+    let one = PAD + MARK + PAD;
+    let both = height(&hud.stats, None, false);
+    assert_eq!(both, one + LINE + PAD);
+    let (width, height) = (
+        (WIDTH as f32 * hud.scale) as usize,
+        (both as f32 * hud.scale) as usize,
+    );
+    let pixels = paint_offscreen(&hud, width, height)?;
+    if let Ok(path) = std::env::var("FLYHIGHSCALING_HUD_SHOT") {
+        std::fs::write(format!("{path}-{width}x{height}.bgra"), &pixels)?;
+    }
+    let below = |pixels: &[u8]| {
+        ((one as f32 * hud.scale) as usize * width..width * height)
+            .filter(|at| pixels[at * 4..at * 4 + 3].iter().any(|&c| c > 200))
+            .count()
+    };
+    assert!(below(&pixels) > 100);
+    // while the window itself is shown there is nothing to say, and the overlay keeps its size
+    hud.stats.motion = Some(None);
+    assert_eq!(super::height(&hud.stats, None, false), both);
+    assert!(below(&paint_offscreen(&hud, width, height)?) < below(&pixels));
+    Ok(())
+}
+
+#[test]
+#[ignore = "needs a display; opens two small windows off the screen for a few seconds"]
+fn the_counter_costs_no_refresh() {
+    use super::super::{PRESENT_LEAD, Timer, VBlank, open_hud};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_HWNDPREV, GetWindow, GetWindowRect, IsWindowVisible, SWP_NOZORDER,
+    };
+    let bounds = RECT {
+        left: -9000,
+        top: -9000,
+        right: -8000,
+        bottom: -8200,
+    };
+    // the present thread's loop: it waits for the refresh, then until just before the next one
+    let seen = |target: Target, counter: bool| {
+        let output = open_hud().unwrap();
+        unsafe {
+            SetWindowPos(
+                output.0,
+                None,
+                -9000,
+                -9000,
+                1000,
+                800,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+            .unwrap();
+        }
+        let shared = Arc::new(Shared::default());
+        let painter = counter.then(|| Painter::start(shared.clone(), Place::Window));
+        let (mut vblank, timer) = (VBlank::new(target.monitor()), Timer::new());
+        let hz = target.refresh_hz();
+        let (mut refreshes, started) = (0, Instant::now());
+        while started.elapsed() < Duration::from_secs(5) {
+            handle_messages();
+            assert!(vblank.wait());
+            let period = Duration::from_secs_f64(1.0 / f64::from(hz));
+            let period = vblank.period().map_or(period, |p| p.min(period));
+            timer.sleep(period.saturating_sub(PRESENT_LEAD));
+            let now = Instant::now();
+            shared.presented(true, true, now, now, refreshes);
+            refreshes += 1;
+            if let Some(painter) = &painter {
+                painter.show(Scene {
+                    output: output.0.0 as isize,
+                    bounds,
+                    frame: (1000, 800),
+                    hz,
+                    full: false,
+                    way: Way::default(),
+                    uncapped: false,
+                    dark: false,
+                    aside: false,
+                });
+            }
+        }
+        // the counter is there: over the output, and as wide as its text
+        let over = unsafe { GetWindow(output.0, GW_HWNDPREV) }.unwrap_or_default();
+        let mut area = RECT::default();
+        let shown = unsafe {
+            GetWindowRect(over, &mut area).is_ok()
+                && IsWindowVisible(over).as_bool()
+                && area.left >= bounds.left
+                && area.right <= bounds.right
+                && area.right > area.left
+        };
+        assert_eq!(shown, counter);
+        refreshes as f64 / started.elapsed().as_secs_f64()
+    };
+    let monitors = crate::capture::monitors().unwrap();
+    thread::scope(|scope| {
+        for monitor in &monitors {
+            let target = monitor.target;
+            scope.spawn(move || {
+                let (without, with) = thread::scope(|scope| {
+                    let without = scope.spawn(|| seen(target, false));
+                    let with = scope.spawn(|| seen(target, true));
+                    (without.join().unwrap(), with.join().unwrap())
+                });
+                let hz = target.refresh_hz();
+                println!("{hz} Hz: {without:.1} refreshes a second, {with:.1} with the counter");
+                assert!(with > without - 1.0);
+            });
+        }
+    });
 }

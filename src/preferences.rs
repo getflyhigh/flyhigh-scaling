@@ -215,6 +215,8 @@ pub(crate) struct HudStyle {
     pub size: u32,
     pub color: HudColor,
     pub background: HudBackground,
+    /// A second line: how smooth the output is.
+    pub motion: bool,
 }
 
 impl Default for HudStyle {
@@ -224,6 +226,7 @@ impl Default for HudStyle {
             size: 100,
             color: HudColor::Auto,
             background: HudBackground::Off,
+            motion: false,
         }
     }
 }
@@ -269,6 +272,7 @@ impl Preset {
             camera_warp: generation.camera_warp,
             warp_fov: generation.warp_fov,
             mouse_path: generation.mouse_path,
+            video_only: generation.video_only,
             ..defaults
         };
         match self {
@@ -329,6 +333,8 @@ pub(crate) struct Generation {
     pub pin_hud: bool,
     pub motion_path: MotionPath,
     pub mouse_path: bool,
+    /// Experimental: in a browser, new frames for the video only, not for the whole page.
+    pub video_only: bool,
 }
 
 impl Default for Generation {
@@ -357,6 +363,7 @@ impl Default for Generation {
             pin_hud: true,
             motion_path: MotionPath::Auto,
             mouse_path: false,
+            video_only: false,
         }
     }
 }
@@ -417,7 +424,12 @@ impl Generation {
     }
 
     pub(crate) fn rebuild_change(&self, to: &Self) -> bool {
-        !self.warp_only() && !to.warp_only()
+        !self.warp_only() && !to.warp_only() && self.finds_video() == to.finds_video()
+    }
+
+    /// Whether the video in a browser's page is found; its capture tells more then.
+    pub(crate) fn finds_video(&self) -> bool {
+        self.video_only && self.content != Content::Game
     }
 
     pub(crate) fn for_session(self) -> Self {
@@ -494,6 +506,7 @@ pub(crate) struct Preferences {
     pub monitors: HashSet<String>,
     pub debug: bool,
     pub record: bool,
+    pub show_borders: bool,
     pub hide_fps: bool,
     pub hud: HudStyle,
     pub preview: bool,
@@ -685,6 +698,9 @@ impl Preferences {
         }
         if self.record != previous.record {
             disk.record = self.record;
+        }
+        if self.show_borders != previous.show_borders {
+            disk.show_borders = self.show_borders;
         }
         if self.hide_fps != previous.hide_fps {
             disk.hide_fps = self.hide_fps;

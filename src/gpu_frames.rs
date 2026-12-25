@@ -158,10 +158,22 @@ impl GpuFrame {
     }
 }
 
+/// What the changes of a capture make of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Counts {
+    Frame,
+    /// Not a frame of its own: its changes come with the next one.
+    Aside,
+    /// The same, but the next capture is compared with this one.
+    Seen,
+}
+
 pub(crate) enum Accepted {
     New(Arc<GpuFrame>),
     Repeat,
     Aside,
+    /// No frame, but what the source shows now.
+    Seen(Arc<GpuFrame>),
     Busy,
     Waiting,
 }
@@ -507,7 +519,7 @@ impl Frames {
         source_size: (u32, u32),
         size: (u32, u32),
         pool: &FramePool,
-        counts: &mut dyn FnMut(&Changed) -> bool,
+        counts: &mut dyn FnMut(&Changed) -> Counts,
     ) -> Result<Accepted> {
         if self
             .previous
@@ -522,7 +534,7 @@ impl Frames {
                 let changed = self.changed(context, source, source_size, size)?;
                 return Ok(if changed == [0; ROWS] {
                     Accepted::Repeat
-                } else if !counts(&changed) {
+                } else if counts(&changed) != Counts::Frame {
                     Accepted::Aside
                 } else {
                     Accepted::Busy
@@ -556,8 +568,13 @@ impl Frames {
                 if changed == [0; ROWS] {
                     return Ok(Accepted::Repeat);
                 }
-                if !counts(&changed) {
-                    return Ok(Accepted::Aside);
+                match counts(&changed) {
+                    Counts::Frame => {}
+                    Counts::Aside => return Ok(Accepted::Aside),
+                    Counts::Seen => {
+                        self.previous = Some(frame.clone());
+                        return Ok(Accepted::Seen(frame));
+                    }
                 }
             }
         }

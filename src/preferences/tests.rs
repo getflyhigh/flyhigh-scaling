@@ -285,6 +285,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
             content: Content::Video,
             camera_warp: true,
             warp_fov: 120,
+            video_only: true,
             fps: 90,
             ..Generation::default()
         };
@@ -296,6 +297,7 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
             (Content::Auto, true)
         );
         assert_eq!((generation.warp_fov, generation.fps), (120, 90));
+        assert!(generation.video_only);
         let changes: [(&str, fn(&mut Generation)); 16] = [
             ("content", |g| g.content = Content::Game),
             ("model", |g| g.model = Model::First),
@@ -345,6 +347,37 @@ fn presets_set_the_whole_page_and_any_change_to_it_is_custom() {
         set(Preset::MaximumQuality),
         (Quality::Maximum, OutputRate::Auto, 100, true)
     );
+}
+
+#[test]
+fn video_only_is_off_until_it_is_turned_on() -> Result<()> {
+    assert!(!Generation::default().video_only);
+    let older: Preferences = serde_json::from_str(r#"{"generation":{"content":"auto"}}"#)?;
+    assert!(!older.generation.video_only);
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("settings.json");
+    let mut prefs = older.clone();
+    prefs.generation.video_only = true;
+    prefs.save(&older, &path)?;
+    let restored = Preferences::read(&path)?;
+    assert!(restored.generation.video_only);
+    assert!(restored.generation_for("d:\\browser.exe").video_only);
+    Ok(())
+}
+
+#[test]
+fn borders_are_off_until_they_are_turned_on() -> Result<()> {
+    let older: Preferences = serde_json::from_str("{}")?;
+    assert!(!older.show_borders);
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("settings.json");
+    let on = Preferences {
+        show_borders: true,
+        ..older.clone()
+    };
+    on.save(&older, &path)?;
+    assert!(Preferences::read(&path)?.show_borders);
+    Ok(())
 }
 
 #[test]
@@ -465,5 +498,30 @@ fn the_discord_status_is_on_until_it_is_turned_off() -> Result<()> {
     prefs.hide_discord = true;
     prefs.save(&base, &path)?;
     assert!(Preferences::read(&path)?.hide_discord);
+    Ok(())
+}
+
+#[test]
+fn a_capture_that_has_to_tell_what_is_painted_starts_anew() {
+    let (off, on) = (
+        Generation::default(),
+        Generation {
+            video_only: true,
+            ..Generation::default()
+        },
+    );
+    assert!(!off.live_change(&on) && !off.rebuild_change(&on));
+    assert!(!on.live_change(&off) && !on.rebuild_change(&off));
+    let quality = Generation {
+        content: Content::Game,
+        ..off
+    };
+    assert!(off.rebuild_change(&quality));
+}
+
+#[test]
+fn the_smoothness_line_is_off_until_it_is_turned_on() -> Result<()> {
+    let older: Preferences = serde_json::from_str(r#"{"hud":{"size":125}}"#)?;
+    assert_eq!((older.hud.size, older.hud.motion), (125, false));
     Ok(())
 }

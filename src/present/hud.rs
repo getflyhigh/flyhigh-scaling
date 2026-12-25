@@ -173,10 +173,12 @@ const WINGS: [([(f32, f32); 3], u32); 2] = [
 ];
 
 fn lines(stats: &HudMetrics, zones: Option<&ZonePanel>, full: bool) -> i32 {
+    let motion = i32::from(stats.motion.is_some());
     if !full {
-        return 0;
+        return motion;
     }
-    ROWS + i32::from(stats.recorded.is_some())
+    ROWS + motion
+        + i32::from(stats.recorded.is_some())
         + i32::from(stats.late + stats.busy > 0)
         + i32::from(stats.warp.is_some())
         + zones.map_or(0, |zones| 1 + zone_lines(zones))
@@ -188,7 +190,8 @@ fn width(full: bool) -> i32 {
 
 fn height(stats: &HudMetrics, zones: Option<&ZonePanel>, full: bool) -> i32 {
     if !full {
-        return PAD + MARK + PAD;
+        let more = lines(stats, zones, full) * LINE;
+        return PAD + MARK + PAD + if more > 0 { more + PAD } else { 0 };
     }
     TOP + TITLE + lines(stats, zones, full) * LINE + PAD + GRAPH + PAD
 }
@@ -367,7 +370,8 @@ fn compose(
         worker_drops: o.missed.load(Ordering::Relaxed),
         missing_pts: o.missing_pts.load(Ordering::Relaxed),
     });
-    let stats = shared.hud_metrics();
+    let mut stats = shared.hud_metrics();
+    stats.motion = (super::hud_style().motion).then(|| shared.motion((!way.tearing).then_some(hz)));
     let layout = layout(
         output,
         bounds,
@@ -485,7 +489,9 @@ pub(super) fn sample_backdrop(
     shown: Option<&Picture>,
     full: bool,
 ) {
-    let height = height(&shared.hud_metrics(), None, full);
+    let mut stats = shared.hud_metrics();
+    stats.motion = super::hud_style().motion.then_some(None);
+    let height = height(&stats, None, full);
     let area = layout(output, bounds, width(full), height).area;
     sample_under(shared, backdrop, shown, area, bounds);
 }
@@ -500,8 +506,26 @@ pub(super) struct Scene {
     pub way: Way,
     pub uncapped: bool,
     pub dark: bool,
+    pub aside: bool,
 }
 
+impl Scene {
+    /// A window of its own follows these at once.
+    fn place(&self) -> (isize, RECT, bool) {
+        (self.output, self.bounds, self.aside)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Place {
+    /// Drawn into the output's pictures.
+    Frame,
+    /// A window over the output.
+    Window,
+}
+
+/// Paints on a thread of its own: the present thread has a millisecond left before the refresh, and misses it when it
+/// paints.
 pub(super) struct Painter {
     scene: Arc<Mutex<Option<Scene>>>,
     image: Arc<Mutex<Option<super::overlay::Image>>>,
@@ -515,7 +539,7 @@ const AT_REST: Duration = Duration::from_millis(330);
 const STOP_CHECK: Duration = Duration::from_millis(10);
 
 impl Painter {
-    pub(super) fn start(shared: Arc<Shared>) -> Self {
+    pub(super) fn start(shared: Arc<Shared>, place: Place) -> Self {
         let scene: Arc<Mutex<Option<Scene>>> = Arc::default();
         let image: Arc<Mutex<Option<super::overlay::Image>>> = Arc::default();
         let stop = Arc::new(AtomicBool::new(false));
@@ -524,6 +548,13 @@ impl Painter {
             thread::Builder::new()
                 .name("hud".into())
                 .spawn(move || {
+                    let window = match (place == Place::Window).then(super::open_hud).transpose() {
+                        Ok(window) => window,
+                        Err(error) => {
+                            shared.log("warn", "debug_overlay.failed", format!("{error:#}"));
+                            return;
+                        }
+                    };
                     let mut readout = Readout::default();
                     let mut shading = Shade::default();
                     let mut failed = false;
@@ -550,9 +581,24 @@ impl Painter {
                             if scene.full || running || shading.moving() {
                                 every = SMOOTH;
                             }
-                            match frame_image(hud, &layout, scene.frame) {
-                                Ok(painted) if published.as_ref() == Some(&painted) => {}
-                                Ok(painted) => {
+                            if scene.aside
+                                && let Some([new, screen, drawn, delay]) = &mut hud.numbers
+                            {
+                                (*screen, *drawn, *delay) = (*new, *new, f32::NAN);
+                                // the window itself is shown, and nobody counts its pictures
+                                hud.stats.motion = hud.stats.motion.map(|_| None);
+                            }
+                            let painted = match &window {
+                                Some(window) => {
+                                    in_window(window.0, &hud, &layout, HWND(scene.output as _))
+                                        .map(|()| None)
+                                }
+                                None => frame_image(hud, &layout, scene.frame).map(Some),
+                            };
+                            match painted {
+                                Ok(None) => {}
+                                Ok(painted) if published == painted => {}
+                                Ok(Some(painted)) => {
                                     published = Some(painted.clone());
                                     *image.lock().unwrap() = Some(painted);
                                 }
@@ -571,6 +617,13 @@ impl Painter {
                             let left = until.saturating_duration_since(Instant::now());
                             if left.is_zero() {
                                 break;
+                            }
+                            if window.is_some() {
+                                handle_messages();
+                                let place = |scene: Option<Scene>| scene.map(|scene| scene.place());
+                                if place(*scene.lock().unwrap()) != place(current) {
+                                    break;
+                                }
                             }
                             thread::sleep(left.min(STOP_CHECK));
                         }
@@ -604,36 +657,10 @@ impl Drop for Painter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn update(
-    window: HWND,
-    output: HWND,
-    bounds: RECT,
-    hz: u32,
-    shared: &Shared,
-    backdrop: &mut Backdrop,
-    shown: Option<&Picture>,
-    readout: &mut Readout,
-    full: bool,
-    way: Way,
-    uncapped: bool,
-    aside: bool,
-) -> Result<bool> {
-    let now = Instant::now();
-    let (mut hud, layout, running) = compose(
-        shared, output, bounds, hz, full, way, uncapped, readout, now,
-    );
-    if aside && let Some([new, screen, drawn, delay]) = &mut hud.numbers {
-        (*screen, *drawn, *delay) = (*new, *new, f32::NAN);
-    }
+fn in_window(window: HWND, hud: &Hud, layout: &Layout, output: HWND) -> Result<()> {
     let mut area = layout.area;
-    if follows_picture() {
-        sample_under(shared, backdrop, shown, area, bounds);
-    }
-    hud.shade = toward_color(&mut backdrop.shading, backdrop.dark, now);
-    let turning = backdrop.shading.moving() || running;
     let full_size = (area.right - area.left, area.bottom - area.top);
-    layer(&hud, full_size, |dc, _, kept| unsafe {
+    layer(hud, full_size, |dc, _, kept| unsafe {
         let kept = kept as i32;
         if layout.right {
             area.left = area.right - kept;
@@ -670,7 +697,16 @@ pub(super) fn update(
     unsafe {
         let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
     }
-    Ok(turning)
+    Ok(())
+}
+
+fn handle_messages() {
+    let mut message = MSG::default();
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            DispatchMessageW(&message);
+        }
+    }
 }
 
 fn layer<T>(
@@ -933,11 +969,31 @@ impl Canvas {
                 self.suffix(end, (TOP, TITLE), &("   covered".into(), WARN));
             }
         }
+        let mut y = TOP + TITLE;
+        if let Some(motion) = m.motion {
+            let (fps, longest) = motion.filter(|_| !idle).map_or_else(
+                || ("—".into(), "—".into()),
+                |motion| {
+                    (
+                        format!("{:.0}", motion.fps),
+                        format!("{:.0}", motion.longest_ms),
+                    )
+                },
+            );
+            let spans = [
+                muted("motion like "),
+                value(fps),
+                muted(" fps, longest pause "),
+                value(longest),
+                muted(" ms"),
+            ];
+            self.spans(PAD, (y, LINE), &spans, self.regular);
+            y += LINE;
+        }
         if !hud.full {
             return;
         }
 
-        let mut y = TOP + TITLE;
         let mut row = |label: &str, spans: Vec<Span>| {
             self.spans(PAD, (y, LINE), &[muted(label)], self.regular);
             self.spans(PAD + LABEL, (y, LINE), &spans, self.regular);
@@ -1324,7 +1380,6 @@ pub(super) struct Backdrop {
     pending: bool,
     failed: bool,
     pub(super) dark: bool,
-    shading: Shade,
 }
 
 #[derive(Default)]
@@ -1334,13 +1389,6 @@ struct Shade {
 }
 
 impl Shade {
-    fn at(dark: bool) -> Self {
-        Self {
-            value: if dark { 1. } else { 0. },
-            at: None,
-        }
-    }
-
     fn toward(&mut self, dark: bool, now: Instant) -> f32 {
         let target = if dark { 1. } else { 0. };
         let step = self.at.map_or(1., |last| {
@@ -1366,19 +1414,8 @@ impl Backdrop {
         Self {
             failed: true,
             dark,
-            shading: Shade::at(dark),
             ..Self::default()
         }
-    }
-
-    #[cfg(test)]
-    fn shade(&mut self, now: Instant) -> f32 {
-        self.shading.toward(self.dark, now)
-    }
-
-    #[cfg(test)]
-    fn turning(&self) -> bool {
-        self.shading.turning(self.dark)
     }
 
     fn sample(&mut self, frame: &Picture, region: Region) -> Result<Option<f32>> {

@@ -94,6 +94,7 @@ impl FlyHighScaling {
         let prefs = loaded.unwrap_or_default();
         crate::framegen::set_adapter(prefs.gpu.clone());
         crate::present::set_counter(!prefs.hide_fps);
+        crate::present::borders::show(prefs.show_borders);
         crate::present::set_hud(prefs.hud);
         crate::present::set_uncapped(prefs.uncapped);
         crate::recording::recover();
@@ -270,6 +271,7 @@ impl FlyHighScaling {
     pub(crate) fn save_preferences(&mut self) {
         self.debug.store(self.prefs.debug, Ordering::Release);
         crate::present::set_counter(!self.prefs.hide_fps);
+        crate::present::borders::show(self.prefs.show_borders);
         crate::present::set_hud(self.prefs.hud);
         match preferences::path().and_then(|path| self.prefs.save(&self.saved, &path)) {
             Ok(()) => {
@@ -346,6 +348,12 @@ impl FlyHighScaling {
     }
 
     pub(crate) fn reconcile(&mut self) {
+        // or it would come back with the next session
+        if self.prefs.preview && self.sessions.values().any(Session::preview_closed) {
+            self.prefs.preview = false;
+            self.save_preferences();
+            self.stop_sessions();
+        }
         let now = Instant::now();
         self.dying.retain(|dying| {
             let stopping_for = now.saturating_duration_since(dying.since);

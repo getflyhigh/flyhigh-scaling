@@ -10,7 +10,7 @@ use super::{
     kit::{
         Button, CONTROL_HEIGHT, Chevron, Glyph, Lit, Row, Segmented, Stepper, Switch, choice_item,
         disclosure, group, keys, menu, menu_divider, menu_label, meter, meters, muted, notice,
-        page, pop, stack, steady_digits, under_meters, within_window,
+        page, pop, section, stack, steady_digits, under_meters, within_window,
     },
     theme::{color, theme},
 };
@@ -713,8 +713,18 @@ impl Panel {
                 cx.notify();
             }),
         );
+        let video_only = Row::new("video-only", "Video only in browsers")
+            .hint("In a browser, only the video in the page gets new frames, unless Content is Game. The rest of the page stays the browser's own, without delay.\nA video gets its new frames a moment after it starts, the largest one if there are several. One faster than about half the monitor's rate may not be found.\nOff: the whole window gets them, page and video together.")
+            .end(Switch::new(g.video_only))
+            .on_click(set(|g| g.video_only = !g.video_only));
+        let experimental = stack()
+            .child(section("Experimental", &t))
+            .child(group([video_only], &t));
         if !open {
-            return stack().child(group(rows, &t)).child(disclosure);
+            return stack()
+                .child(group(rows, &t))
+                .child(disclosure)
+                .child(experimental);
         }
         let (basic, mut rows) = (rows, Vec::new());
         let game = !matches!(g.content, Content::Video | Content::Anime);
@@ -827,6 +837,7 @@ impl Panel {
             .child(group(basic, &t))
             .child(disclosure)
             .child(group(rows, &t))
+            .child(experimental)
     }
 
     fn memory(&self, t: &super::theme::Theme) -> Option<(Div, bool)> {
@@ -1289,6 +1300,14 @@ impl Panel {
                         panel.app.save_preferences();
                         cx.notify();
                     })),
+                Row::new("hud-motion", "Smoothness")
+                    .hint("A line under the FPS counter, about the last two seconds.\nMotion like: the average frame rate, with each picture counted for as long as it stays on the screen. As many as the output has: perfectly even.\nLongest pause: the longest that one picture stayed.")
+                    .end(Switch::new(hud.motion))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.app.prefs.hud.motion = !hud.motion;
+                        panel.app.save_preferences();
+                        cx.notify();
+                    })),
                 Row::new("debug", "Debug overlay")
                     .end(Switch::new(debug))
                     .on_click(cx.listener(move |panel, _, _, cx| {
@@ -1390,10 +1409,20 @@ impl Panel {
                     .label("Open folder")
                     .on_click(|_, _, _| crate::diagnostics::reveal()),
             );
+        let borders = Row::new("borders", "Show borders")
+            .hint("A border around what FlyHighScaling covers at this moment, to see what it chose.\nGreen: a video it found in a browser, with Video only in browsers.\nBlue: a whole window or monitor.\nNo border: what you see is the app itself.")
+            .end(Switch::new(self.app.prefs.show_borders))
+            .on_click(cx.listener(|panel, _, _, cx| {
+                panel.app.prefs.show_borders = !panel.app.prefs.show_borders;
+                panel.app.save_preferences();
+                cx.notify();
+            }));
         stack()
             .children(self.bundle_error.clone().map(|error| notice(error, &t)))
             .child(group([recording].into_iter().chain(recorded), &t))
             .child(group([self.bundle_row(cx), carried, logs, report], &t))
+            .child(section("Developer options", &t))
+            .child(group([borders], &t))
     }
 
     fn bundle_row(&self, cx: &mut Context<Self>) -> Row {

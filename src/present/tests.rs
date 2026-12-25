@@ -16,7 +16,7 @@ fn overlay_is_visible_scaled_and_click_through() {
         right: 300,
         bottom: 300,
     };
-    let (window, mut presenter) = open_output(monitor, bounds, false, false).unwrap();
+    let (window, mut presenter) = open_output(monitor, bounds, false, false, false).unwrap();
     assert_eq!(presenter.name(), "DXGI flip");
     unsafe {
         SetWindowDisplayAffinity(window.0, WDA_NONE).unwrap();
@@ -33,7 +33,11 @@ fn overlay_is_visible_scaled_and_click_through() {
         pixels: crate::session::Pixels::Cpu(Arc::from(pixels)),
         held: None,
     };
-    assert!(presenter.draw(window.0, &frame).unwrap());
+    assert!(
+        presenter
+            .draw(window.0, &frame, Default::default())
+            .unwrap()
+    );
     unsafe {
         let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
     }
@@ -66,7 +70,9 @@ fn overlay_is_visible_scaled_and_click_through() {
     assert_ne!(under, window.0, "clicks pass through to the window below");
     let mut center_at = |alpha: u8| unsafe {
         SetLayeredWindowAttributes(window.0, COLORREF(0), alpha, LWA_ALPHA).unwrap();
-        presenter.draw(window.0, &frame).unwrap();
+        presenter
+            .draw(window.0, &frame, Default::default())
+            .unwrap();
         std::thread::sleep(Duration::from_millis(150));
         let screen = GetDC(None);
         let color = GetPixel(screen, 200, 200);
@@ -105,7 +111,7 @@ fn display_lag_by_way_of_presenting() {
     let _game = std::env::var_os("FLYHIGHSCALING_LAG_GAME").map(|_| Game::start(bounds));
     let _cursor = std::env::var_os("FLYHIGHSCALING_LAG_CURSOR").map(|_| Circling::start(bounds));
     for tearing in [false, true] {
-        let (window, presenter) = open_output(target, bounds, false, tearing).unwrap();
+        let (window, presenter) = open_output(target, bounds, false, tearing, false).unwrap();
         let Presenter::Flip(mut flip) = presenter else {
             panic!("no swap chain");
         };
@@ -124,7 +130,7 @@ fn display_lag_by_way_of_presenting() {
             assert!(vblank.wait());
             let period = vblank.period().map_or(period, |p| p.min(period));
             timer.sleep(period.saturating_sub(PRESENT_LEAD));
-            flip.draw(window.0, &frame).unwrap();
+            flip.draw(window.0, &frame, Default::default()).unwrap();
             unsafe {
                 let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
             }
@@ -485,7 +491,7 @@ fn capture_lag_by_way_of_capturing() {
                 let _ = thread.join();
             })
         };
-        let (window, presenter) = open_output(target, bounds, false, false).unwrap();
+        let (window, presenter) = open_output(target, bounds, false, false, false).unwrap();
         let Presenter::Flip(mut flip) = presenter else {
             panic!("no swap chain");
         };
@@ -499,7 +505,7 @@ fn capture_lag_by_way_of_capturing() {
                 }
             }
             assert!(vblank.wait());
-            flip.draw(window.0, &still).unwrap();
+            flip.draw(window.0, &still, Default::default()).unwrap();
             unsafe {
                 let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
             }
@@ -696,7 +702,7 @@ fn the_cursor_in_the_frame_keeps_the_output_off_composition() {
         held: None,
     };
     let _game = Game::start(bounds);
-    let (window, presenter) = open_output(target, bounds, false, true).unwrap();
+    let (window, presenter) = open_output(target, bounds, false, true, false).unwrap();
     let Presenter::Flip(mut flip) = presenter else {
         panic!("no swap chain");
     };
@@ -730,7 +736,7 @@ fn the_cursor_in_the_frame_keeps_the_output_off_composition() {
             );
             drawn += u32::from(image.is_some());
             flip.set_cursor(image);
-            flip.draw(window.0, &frame).unwrap();
+            flip.draw(window.0, &frame, Default::default()).unwrap();
             unsafe {
                 let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
             }

@@ -7,6 +7,7 @@ Every option in the app has a hint behind its **?**. This page has the same in o
 - [Sources](#sources)
 - [Generation](#generation)
 - [Camera warp](#camera-warp-experimental)
+- [Video only in browsers](#video-only-in-browsers-experimental)
 - [Output and overlay](#output-and-overlay)
 - [Discord status](#discord-status)
 - [Hotkeys](#hotkeys)
@@ -22,7 +23,7 @@ Every option in the app has a hint behind its **?**. This page has the same in o
 - **Monitors.** Pick one or more displays; each gets its own capture and output.
 
 The result is drawn over the source, and clicks go through to it. With **Preview window** on, it shows in a separate
-window instead.
+window instead; closing that window turns the setting off.
 
 ## Generation
 
@@ -59,6 +60,7 @@ Changing anything by hand turns the preset into **Custom**.
 | **Pin new HUD** | Games: a panel or message that has just appeared stays put while the world moves behind it. |
 | **Protect crosshair** | Games: the crosshair is never interpolated. Its shape is found by itself after a few seconds of looking around. |
 | **Camera warp** | Games, experimental: see below. |
+| **Video only in browsers** | Experimental, off by default: see [below](#video-only-in-browsers-experimental). |
 
 Repeated frames are skipped at capture: a 30 fps video on a 240 Hz monitor is interpolated from its 30 unique frames.
 When a whole monitor is captured, the largest area that changes as one sets the pace, so an animation next to the game
@@ -81,11 +83,37 @@ mouse almost at once, even though the picture itself comes with the interpolatio
 **Warp only** (an Output rate) makes no new frames at all. On every refresh it shows the game's newest frame, turned by
 the mouse: the camera turns smoothly at the monitor's rate while the world moves at the game's.
 
+## Video only in browsers *(experimental)*
+
+Windows captures a browser's whole window as one picture, so a chat, a hover effect or a cursor in a text field counts
+as a frame of the video, and the whole page gets the video's delay. With this on, unless Content is Game, FlyHigh finds
+the video in the page and makes new frames for it alone:
+
+- The output covers the video. The rest of the page stays the browser's own, without delay.
+- A page without a video, a stopped video and a page that scrolls are left alone.
+- With more than one video, the largest is used.
+- On Windows 11 24H2 or newer the video is covered to the pixel, from what Windows says the browser painted. Older
+  versions do not tell, and the edges are found to about a thirtieth of the window.
+- The video goes to the screen on the monitor's refresh, without tearing, also with **G-Sync / FreeSync** or
+  **Uncapped** on.
+
+It is off by default, because it is not perfect. The video is found by its even pace, so it gets its new frames a
+moment after it starts, and one faster than about half the monitor's rate may not be found.
+
 ## Output and overlay
 
-**Settings → Output** holds the FPS counter and the debug overlay (corner, size, colour, background),
-**G-Sync / FreeSync**, **Uncapped** and **Preview window**. **Record diagnostics** and the diagnostic bundle are in
-**Settings → Diagnostics**, see [Diagnostics](diagnostics.md).
+**Settings → Output** holds the FPS counter, its smoothness line and the debug overlay (corner, size, colour,
+background), **G-Sync / FreeSync**, **Uncapped** and **Preview window**. **Record diagnostics** and the diagnostic
+bundle are in **Settings → Diagnostics**, see [Diagnostics](diagnostics.md).
+
+The counter shows the source's frame rate, the output's and the delay, for example `30 / 120 / 94 ms`. Both rates are
+averages of the last two seconds, so a short stutter in a video shows as `28 / 118` or the like for that long.
+**Smoothness** adds a line under it, about the same two seconds:
+
+- **Motion like 108 fps** is the average frame rate with each picture counted for as long as it stays on the screen.
+  It is the output's own rate when all of them stay equally long. 120 fps on a 144 Hz monitor cannot: every fifth
+  picture stays for two refreshes. 144 fps can, and so can 120 fps on a 120 Hz monitor.
+- **Longest pause** is the longest that one picture stayed.
 
 **Uncapped** sends every new frame to the screen as soon as it is ready, without waiting for a refresh. It works only
 where the output skips DWM composition (a hardware plane or direct flip). The picture tears, but the delay is lower.

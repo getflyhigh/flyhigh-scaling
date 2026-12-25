@@ -38,10 +38,11 @@ use windows_capture::{
 
 use crate::{
     crosshair::Watch,
-    gpu_frames::{self, Accepted, Frames, GpuFrame},
+    gpu_frames::{self, Accepted, Counts, Frames, GpuFrame},
     pacing::host_ms,
     session::{Pixels, Shared},
     source_clock::SourceClock,
+    video_area::Part,
 };
 mod rhythm;
 pub(crate) mod zone_gpu;
@@ -163,6 +164,16 @@ impl Target {
                 }
             }
         }
+    }
+
+    /// A window that fills its monitor without a frame, as browsers make it for a fullscreen video.
+    pub(crate) fn fullscreen(self) -> bool {
+        use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, WS_CAPTION};
+        let Self::Window(raw) = self else {
+            return false;
+        };
+        let style = unsafe { GetWindowLongPtrW(HWND(raw as _), GWL_STYLE) } as u32;
+        style & WS_CAPTION.0 != WS_CAPTION.0 && self.fills_monitor()
     }
 
     pub(crate) fn start(
@@ -353,7 +364,7 @@ pub(crate) fn application_targets(rules: &[AppRule]) -> HashMap<Target, String> 
     known.retain(|process_id, _| paths.contains_key(process_id));
     applications
 }
-const PLAYERS: &[&str] = &[
+const BROWSERS: &[&str] = &[
     "chrome.exe",
     "chromium.exe",
     "msedge.exe",
@@ -368,6 +379,9 @@ const PLAYERS: &[&str] = &[
     "thorium.exe",
     "arc.exe",
     "browser.exe",
+];
+
+const PLAYERS: &[&str] = &[
     "vlc.exe",
     "mpv.exe",
     "mpvnet.exe",
@@ -391,8 +405,17 @@ const PLAYERS: &[&str] = &[
 ];
 
 pub(crate) fn plays_video(target: Target) -> bool {
+    target_path(target).is_some_and(|path| is_player(&path))
+}
+
+/// A browser: its window shows a page, with or without a video.
+pub(crate) fn shows_pages(target: Target) -> bool {
+    target_path(target).is_some_and(|path| is_browser(&path))
+}
+
+fn target_path(target: Target) -> Option<String> {
     let Target::Window(hwnd) = target else {
-        return false;
+        return None;
     };
     let mut process_id = 0;
     unsafe {
@@ -401,11 +424,15 @@ pub(crate) fn plays_video(target: Target) -> bool {
             Some(&mut process_id),
         );
     }
-    application_path(process_id).is_some_and(|path| is_player(&path))
+    application_path(process_id)
+}
+
+fn is_browser(path: &str) -> bool {
+    BROWSERS.contains(&exe_name(path).as_str())
 }
 
 fn is_player(path: &str) -> bool {
-    PLAYERS.contains(&exe_name(path).as_str())
+    is_browser(path) || PLAYERS.contains(&exe_name(path).as_str())
 }
 
 pub(crate) fn application_path(process_id: u32) -> Option<String> {
@@ -495,6 +522,34 @@ fn start_capture<T: TryInto<GraphicsCaptureItemType> + Clone + Send + 'static>(
     start_capture_with(target, shared, DrawBorderSettings::Default, interval)
 }
 
+/// The rectangles of the window that were painted since the capture before, where Windows tells them.
+fn painted(frame: &Frame<'_>, of: (u32, u32)) -> Vec<Part> {
+    let Ok(regions) = frame.dirty_regions() else {
+        return Vec::new();
+    };
+    let within = |from: i32, length: i32, size: u32| {
+        let size = i64::from(size);
+        let from = i64::from(from);
+        let to = from + i64::from(length);
+        (from.clamp(0, size) as u32, to.clamp(0, size) as u32)
+    };
+    regions
+        .iter()
+        .map(|region| {
+            let (left, right) = within(region.x, region.width, of.0);
+            let (top, bottom) = within(region.y, region.height, of.1);
+            Part {
+                left,
+                top,
+                right,
+                bottom,
+                of,
+            }
+        })
+        .filter(|part| part.left < part.right && part.top < part.bottom)
+        .collect()
+}
+
 fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
     target: T,
     shared: Arc<Shared>,
@@ -507,7 +562,13 @@ fn start_capture_with<T: TryInto<GraphicsCaptureItemType> + Send + 'static>(
         border,
         SecondaryWindowSettings::Default,
         interval,
-        DirtyRegionSettings::Default,
+        if shared.follows_video()
+            && GraphicsCaptureApi::is_dirty_region_supported().unwrap_or(false)
+        {
+            DirtyRegionSettings::ReportOnly
+        } else {
+            DirtyRegionSettings::Default
+        },
         if shared.zones.is_none() {
             ColorFormat::Rgba8
         } else {
@@ -608,13 +669,15 @@ impl Receiver {
                     let copied = Instant::now();
                     match &accepted {
                         Accepted::New(_) => self.rhythm.new_frame(composed),
-                        Accepted::Repeat | Accepted::Aside => self.rhythm.repeat(),
+                        Accepted::Repeat | Accepted::Aside | Accepted::Seen(_) => {
+                            self.rhythm.repeat();
+                        }
                         Accepted::Busy | Accepted::Waiting => {}
                     }
                     let what = match &accepted {
                         Accepted::New(_) => "new",
                         Accepted::Repeat => "same",
-                        Accepted::Aside => "aside",
+                        Accepted::Aside | Accepted::Seen(_) => "aside",
                         Accepted::Busy => "busy",
                         Accepted::Waiting => "waiting",
                     };
@@ -629,6 +692,10 @@ impl Receiver {
                             Some(gpu)
                         }
                         Accepted::Repeat | Accepted::Aside => None,
+                        Accepted::Seen(gpu) => {
+                            self.shared.page_changed(size, composed, gpu);
+                            None
+                        }
                         Accepted::Busy => {
                             self.shared.capture_busy();
                             None
@@ -651,6 +718,7 @@ impl Receiver {
                         .log("warn", "capture.gpu_fallback", format!("{error:#}"));
                     self.gpu_path = false;
                     self.frames = None;
+                    self.shared.stop_following_video();
                 }
             }
         }
@@ -717,6 +785,7 @@ impl Receiver {
         }
         let frames = self.frames.as_mut().unwrap();
         if self.shared.zones.is_none()
+            && !self.shared.follows_video()
             && source_size == size
             && let Some(accepted) = frames.copy(
                 frame.device_context(),
@@ -733,7 +802,16 @@ impl Receiver {
             source_size,
             size,
             &self.shared.frame_pool,
-            &mut |changed| self.clock.frame(host_ms(composed), changed),
+            &mut |changed| {
+                if self.shared.follows_video() {
+                    self.shared
+                        .video_capture(composed, changed, painted(frame, source_size))
+                } else if self.clock.frame(host_ms(composed), changed) {
+                    Counts::Frame
+                } else {
+                    Counts::Aside
+                }
+            },
         )
     }
 
